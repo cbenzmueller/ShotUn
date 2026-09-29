@@ -1,7 +1,7 @@
 defmodule ShotUn.MixProject do
   use Mix.Project
 
-  @version "0.2.1"
+  @version "0.2.2"
   @source_url "https://github.com/jcschuster/ShotUn"
 
   def project do
@@ -59,7 +59,7 @@ defmodule ShotUn.MixProject do
       links: %{
         "GitHub" => @source_url
       },
-      files: ~w(lib LICENSE LICENSE-APACHE mix.exs README.md)
+      files: ~w(lib LICENSE LICENSE-APACHE mix.exs README.md CITATION.cff)
     ]
   end
 
