@@ -1,5 +1,7 @@
 # ShotUn
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23044593.svg)](https://doi.org/10.5281/zenodo.23044593)
+
 **ShotUn** adapts the higher-order unification algorithm developed in the
 library [_HOL_](https://hexdocs.pm/hol/readme.html) to the data structures and
 semantics of [_ShotDs_](https://hexdocs.pm/shot_ds/readme.html).
