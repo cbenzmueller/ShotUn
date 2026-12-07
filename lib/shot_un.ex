@@ -725,21 +725,10 @@ defmodule ShotUn do
        when length(l_bvars) != length(r_bvars),
        do: :stuck
 
-  defp check_bound_variables(flex, rigid, state) do
-    opened = Enum.map(flex.bvars, &Declaration.fresh_var(&1.type))
-    opened_ids = Enum.map(opened, &TF.make_term/1)
-    flex_fvars = TF.get_term!(TF.fold_apply!(flex.id, opened_ids)).fvars
-    rigid_body = TF.get_term!(TF.fold_apply!(rigid.id, opened_ids))
+  defp check_bound_variables(%Term{bvars: bvars} = flex, rigid, state) do
+    offered = loose_indices(flex.args, length(bvars))
 
-    # The bound variables that the rigid side has and the flex side has not.
-    missing =
-      for var <- opened,
-          var in rigid_body.fvars,
-          var not in flex_fvars,
-          into: MapSet.new(),
-          do: var
-
-    if MapSet.size(missing) > 0 and kept?(rigid_body, missing, MapSet.new(opened)),
+    if MapSet.size(offered) < length(bvars) and keeps_other?(rigid, offered),
       do:
         fail(
           state,
@@ -749,18 +738,73 @@ defmodule ShotUn do
       else: :stuck
   end
 
-  # Whether one of the variables in `missing` occurs in the term below rigid
-  # heads only. The variables in `opened` stand for bound variables and are
-  # rigid heads; any other variable at a head ends the path.
-  defp kept?(%Term{id: id}, missing, opened) do
-    search_rigid([id], MapSet.new(), fn %Term{head: head, fvars: fvars} ->
+  # The bound variables of the `binders` enclosing binders that occur in the
+  # terms, as de Bruijn indices relative to these terms. A term is looked at
+  # once for every number of binders above it (terms are shared), and the
+  # search ends when all of them are found.
+  @spec loose_indices([Term.term_id()], non_neg_integer()) :: MapSet.t(pos_integer())
+  defp loose_indices(ids, binders) do
+    {found, _seen} = collect_loose(ids, 0, binders, {MapSet.new(), MapSet.new()})
+    found
+  end
+
+  defp collect_loose(ids, above, binders, acc) do
+    Enum.reduce_while(ids, acc, fn id, {found, seen} = acc ->
       cond do
-        MapSet.disjoint?(fvars, missing) -> :skip
-        head.kind == :fv and head in missing -> :found
-        head.kind == :fv and head not in opened -> :skip
-        true -> :descend
+        MapSet.size(found) == binders ->
+          {:halt, acc}
+
+        MapSet.member?(seen, {id, above}) ->
+          {:cont, acc}
+
+        true ->
+          %Term{bvars: bvars, head: head, args: args} = TF.get_term!(id)
+          below = above + length(bvars)
+          found = add_loose(found, head, below)
+          {:cont, collect_loose(args, below, binders, {found, MapSet.put(seen, {id, above})})}
       end
     end)
+  end
+
+  # A bound-variable head whose de Bruijn index reaches beyond the `below`
+  # binders between it and the terms the search started from.
+  defp add_loose(found, %{kind: :bv, name: index}, below) when index > below,
+    do: MapSet.put(found, index - below)
+
+  defp add_loose(found, _head, _below), do: found
+
+  # Whether the rigid term has, below rigid heads only, one of its outer
+  # bound variables that is not in `offered` (de Bruijn indices relative to
+  # the body of the term). A free variable at a head ends the path.
+  @spec keeps_other?(Term.t(), MapSet.t(pos_integer())) :: boolean()
+  defp keeps_other?(%Term{head: head, args: args}, offered) do
+    kept_at?(head, 0, offered) or keeps_other_in?(args, 0, offered, MapSet.new()) == true
+  end
+
+  defp kept_at?(%{kind: :bv, name: index}, below, offered) when index > below,
+    do: not MapSet.member?(offered, index - below)
+
+  defp kept_at?(_head, _below, _offered), do: false
+
+  # Returns `true`, or the set of `{term, binders above}` already searched.
+  defp keeps_other_in?([], _above, _offered, seen), do: seen
+
+  defp keeps_other_in?([id | ids], above, offered, seen) do
+    %Term{bvars: bvars, head: head, args: args} = TF.get_term!(id)
+    below = above + length(bvars)
+
+    cond do
+      head.kind == :fv or MapSet.member?(seen, {id, above}) ->
+        keeps_other_in?(ids, above, offered, seen)
+
+      kept_at?(head, below, offered) ->
+        true
+
+      true ->
+        with %MapSet{} = seen <-
+               keeps_other_in?(args, below, offered, MapSet.put(seen, {id, above})),
+             do: keeps_other_in?(ids, above, offered, seen)
+    end
   end
 
   # Whether the term is a variable in η-long form, possibly below binders it
