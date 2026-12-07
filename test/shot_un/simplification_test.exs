@@ -134,6 +134,15 @@ defmodule ShotUn.SimplificationTest do
              end)
     end
 
+    test "X = F X stays a flex-flex pair" do
+      x = TF.make_free_var_term("X", type_i())
+      z = TF.make_free_var_term("F", type_ii())
+      pair = {x, app(z, x)}
+
+      # Solvable, e.g. by F = λz. z.
+      assert {:complete, [%UnifSolution{substitutions: [], flex_pairs: [^pair]}]} = decide(pair)
+    end
+
     test "F (f a) = f (F a) keeps its unifiers" do
       x = TF.make_free_var_term("F", type_ii())
       pair = {app(x, app(f(), a())), app(f(), app(x, a()))}
