@@ -200,4 +200,81 @@ defmodule ShotUn.SimplificationTest do
                Enum.to_list(ShotUn.unify({x, y}))
     end
   end
+
+  describe "bound variables of the rigid side" do
+    test "a flex-rigid pair fails when the rigid side keeps a bound variable the flex side cannot have" do
+      x = TF.make_free_var_term("F", type_ii())
+
+      # λx. F a = λx. g (F a) x: without the check, imitation goes on for ever.
+      left = lambda(type_i(), fn _x -> app(x, a()) end)
+      right = lambda(type_i(), fn y -> app(g(), [app(x, a()), y]) end)
+
+      assert {:complete, []} == decide({left, right})
+      assert {:complete, []} == decide({right, left})
+    end
+
+    test "the bound variable may be deep in the rigid side" do
+      x = TF.make_free_var_term("F", type_ii())
+      left = lambda(type_i(), fn _x -> app(x, a()) end)
+      right = lambda(type_i(), fn y -> tower(f(), 14, y) end)
+
+      # Imitation would have to go down the whole tower to find out.
+      assert {:complete, []} ==
+               ShotUn.unify_deepening({left, right}, first_depth: 3, max_depth: 3)
+    end
+
+    test "the bound variable may be the rigid head itself" do
+      x = TF.make_free_var_term("F", type_ii())
+      left = lambda(type_ii(), fn _y -> app(x, a()) end)
+      right = lambda(type_ii(), fn y -> app(y, app(x, a())) end)
+
+      assert {:complete, []} == decide({left, right})
+    end
+
+    test "an occurrence below a variable of the flex side counts" do
+      x = TF.make_free_var_term("F", type_ii())
+      y = TF.make_free_var_term("G", type_ii())
+      left = lambda(type_i(), fn z -> app(x, app(y, z)) end)
+      right = lambda(type_i(), fn z -> app(f(), z) end)
+
+      assert {:complete, solutions} = decide({left, right})
+      assert solutions != []
+      assert_unifiers([{left, right}], solutions)
+    end
+
+    test "an occurrence below a variable of the rigid side does not fail" do
+      x = TF.make_free_var_term("F", type_ii())
+      y = TF.make_free_var_term("G", type_ii())
+      left = lambda(type_i(), fn _z -> app(x, a()) end)
+      right = lambda(type_i(), fn z -> app(f(), app(y, z)) end)
+
+      # G = λz. a, F = λz. f z among others
+      assert {_status, [_ | _]} = decide({left, right})
+    end
+
+    test "an argument discarded by an earlier binding offers nothing" do
+      # Y = λs z. z, then λs z. X (Y s) z = λs z. f s: X (λw. w) z cannot have s.
+      x = TF.make_free_var_term("X", Type.new(:i, [type_ii(), type_i()]))
+      y = TF.make_free_var_term("Y", type_iii())
+      second = lambda([type_i(), type_i()], fn _s, z -> z end)
+      left = lambda([type_i(), type_i()], fn s, z -> app(x, [app(y, s), z]) end)
+      right = lambda([type_i(), type_i()], fn s, _z -> app(f(), s) end)
+
+      assert {:complete, []} == decide([{left, right}, {y, second}])
+
+      # Without that binding there are unifiers.
+      assert {_status, [_ | _]} = decide({left, right})
+    end
+
+    test "inner binders of the rigid side are not confused with outer ones" do
+      x = TF.make_free_var_term("F", type_ii())
+      h = TF.make_const_term("h", Type.new(:i, type_ii()))
+      left = lambda(type_i(), fn _x -> app(x, a()) end)
+      right = lambda(type_i(), fn _x -> app(h, lambda(type_i(), fn z -> z end)) end)
+
+      assert {:complete, solutions} = decide({left, right})
+      assert length(solutions) == 1
+      assert_unifiers([{left, right}], solutions)
+    end
+  end
 end

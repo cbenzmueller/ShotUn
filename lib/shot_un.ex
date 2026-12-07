@@ -669,7 +669,7 @@ defmodule ShotUn do
   defp simplify_flex_rigid(%Term{head: var} = flex, rigid, state, rest) do
     case eta_variable(flex) do
       :error ->
-        :stuck
+        check_bound_variables(flex, rigid, state)
 
       {:ok, unused} ->
         cond do
@@ -681,7 +681,7 @@ defmodule ShotUn do
 
           # The occurrence may be in an argument that a binding discards.
           true ->
-            :stuck
+            check_bound_variables(flex, rigid, state)
         end
     end
   end
@@ -694,6 +694,10 @@ defmodule ShotUn do
   # depend on x̄ either, this is X = λȳ. t. Dependence is read off the
   # syntax by opening both abstractions with fresh variables; if t depends
   # on x̄, the pair is left to the general rules.
+  defp eliminate(_var, _unused, %Term{bvars: l_bvars}, %Term{bvars: r_bvars}, _state, _rest)
+       when length(l_bvars) != length(r_bvars),
+       do: :stuck
+
   defp eliminate(var, unused, flex, rigid, state, rest) do
     opened = Enum.map(flex.bvars, &Declaration.fresh_var(&1.type))
     body_id = TF.fold_apply!(rigid.id, Enum.map(opened, &TF.make_term/1))
@@ -701,11 +705,62 @@ defmodule ShotUn do
     body_fvars = TF.get_term!(body_id).fvars
 
     if Enum.any?(dropped, &(&1 in body_fvars)) do
-      :stuck
+      check_bound_variables(flex, rigid, state)
     else
       binding_id = List.foldr(kept, body_id, &TF.make_abstr_term!(&2, &1))
       bind(var, binding_id, state, rest)
     end
+  end
+
+  # λx̄. X s̄ = λx̄. h t̄ has no solution if the rigid side keeps, below rigid
+  # heads only, one of the x̄ that occurs nowhere in s̄: the binding of X is
+  # closed, so an instance of the flex side has no bound variable that its
+  # arguments do not have, and an occurrence below rigid heads is in every
+  # instance of the rigid side. Substitutions are applied to the pairs as
+  # they are made, so the arguments are read as they stand.
+  defp check_bound_variables(%Term{bvars: []}, _rigid, _state), do: :stuck
+
+  # Not η-long on both sides (possible with type variables): no claim.
+  defp check_bound_variables(%Term{bvars: l_bvars}, %Term{bvars: r_bvars}, _state)
+       when length(l_bvars) != length(r_bvars),
+       do: :stuck
+
+  defp check_bound_variables(flex, rigid, state) do
+    opened = Enum.map(flex.bvars, &Declaration.fresh_var(&1.type))
+    opened_ids = Enum.map(opened, &TF.make_term/1)
+    flex_fvars = TF.get_term!(TF.fold_apply!(flex.id, opened_ids)).fvars
+    rigid_body = TF.get_term!(TF.fold_apply!(rigid.id, opened_ids))
+
+    # The bound variables that the rigid side has and the flex side has not.
+    missing =
+      for var <- opened,
+          var in rigid_body.fvars,
+          var not in flex_fvars,
+          into: MapSet.new(),
+          do: var
+
+    if MapSet.size(missing) > 0 and kept?(rigid_body, missing, MapSet.new(opened)),
+      do:
+        fail(
+          state,
+          :bvar_clash,
+          "the rigid side keeps a bound variable the flex side cannot have"
+        ),
+      else: :stuck
+  end
+
+  # Whether one of the variables in `missing` occurs in the term below rigid
+  # heads only. The variables in `opened` stand for bound variables and are
+  # rigid heads; any other variable at a head ends the path.
+  defp kept?(%Term{id: id}, missing, opened) do
+    search_rigid([id], MapSet.new(), fn %Term{head: head, fvars: fvars} ->
+      cond do
+        MapSet.disjoint?(fvars, missing) -> :skip
+        head.kind == :fv and head in missing -> :found
+        head.kind == :fv and head not in opened -> :skip
+        true -> :descend
+      end
+    end)
   end
 
   # Whether the term is a variable in η-long form, possibly below binders it
@@ -729,31 +784,42 @@ defmodule ShotUn do
   # proves nothing: X = f (F X) and X = λy. y (X (λz. a)) have solutions.
   @spec rigid_occurrence?(Declaration.free_var_t(), Term.t()) :: boolean()
   defp rigid_occurrence?(var, %Term{args: args}) do
-    {found?, _seen} = rigid_occurrence_in(args, var, MapSet.new())
+    search_rigid(args, MapSet.new(), fn %Term{head: head, fvars: fvars} = term ->
+      cond do
+        var not in fvars -> :skip
+        head.kind != :fv -> :descend
+        head == var and eta_variable(term) != :error -> :found
+        true -> :skip
+      end
+    end)
+  end
+
+  # Depth-first search through the terms and their arguments. `visit` says
+  # for a term whether it is what is looked for (`:found`), whether its
+  # arguments are to be searched (`:descend`) or not (`:skip`). `seen` holds
+  # the terms already searched: terms are shared, and what `visit` says
+  # depends on the term alone.
+  @spec search_rigid([Term.term_id()], MapSet.t(), (Term.t() -> :found | :descend | :skip)) ::
+          boolean()
+  defp search_rigid(ids, seen, visit) do
+    {found?, _seen} = do_search_rigid(ids, seen, visit)
     found?
   end
 
-  # `seen` holds the subterms already searched: terms are shared.
-  defp rigid_occurrence_in(arg_ids, var, seen) do
-    Enum.reduce_while(arg_ids, {false, seen}, fn id, {false, seen} ->
-      term = TF.get_term!(id)
+  defp do_search_rigid([], seen, _visit), do: {false, seen}
 
-      cond do
-        MapSet.member?(seen, id) or var not in term.fvars ->
-          {:cont, {false, seen}}
+  defp do_search_rigid([id | ids], seen, visit) do
+    case if(MapSet.member?(seen, id), do: :skip, else: visit.(TF.get_term!(id))) do
+      :found ->
+        {true, seen}
 
-        term.head.kind == :fv ->
-          if term.head == var and eta_variable(term) != :error,
-            do: {:halt, {true, seen}},
-            else: {:cont, {false, MapSet.put(seen, id)}}
+      :skip ->
+        do_search_rigid(ids, MapSet.put(seen, id), visit)
 
-        true ->
-          case rigid_occurrence_in(term.args, var, MapSet.put(seen, id)) do
-            {true, seen} -> {:halt, {true, seen}}
-            {false, seen} -> {:cont, {false, seen}}
-          end
-      end
-    end)
+      :descend ->
+        with {false, seen} <- do_search_rigid(TF.get_term!(id).args, MapSet.put(seen, id), visit),
+             do: do_search_rigid(ids, seen, visit)
+    end
   end
 
   defp bind(var, term_id, state, rest_pairs) do

@@ -250,6 +250,7 @@ defmodule ShotUn.Trace.Mermaid do
   defp rule_name(:type_mismatch), do: "type mismatch"
   defp rule_name(:rigid_clash), do: "rigid clash"
   defp rule_name(:occurs), do: "occurs check"
+  defp rule_name(:bvar_clash), do: "bound variable clash"
   defp rule_name(:no_decompose), do: "decompose fail"
   defp rule_name(:depth_exhausted), do: "depth exhausted"
   defp rule_name(:invert_fail), do: "inversion fail"
