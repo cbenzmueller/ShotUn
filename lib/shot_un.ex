@@ -40,7 +40,7 @@ defmodule ShotUn do
   """
 
   alias ShotDs.Util.Formatter
-  alias ShotDs.Data.{Substitution, Term}
+  alias ShotDs.Data.{Declaration, Substitution, Term}
   alias ShotDs.Stt.TermFactory, as: TF
   alias ShotDs.Stt.Semantics
   alias ShotUn.{Bindings, Fragment, Internal, Matching, Pattern, Tracer, UnifSolution}
@@ -666,19 +666,75 @@ defmodule ShotUn do
   # `:stuck` when only imitation and projection are left.
   @spec simplify_flex_rigid(Term.t(), Term.t(), search_state(), [term_pair()]) ::
           step_t() | :stuck
-  defp simplify_flex_rigid(%Term{head: var, args: [], bvars: []}, rigid, state, rest),
-    do: bind(var, rigid, state, rest)
+  defp simplify_flex_rigid(%Term{head: var} = flex, rigid, state, rest) do
+    cond do
+      eta_variable(flex) == :error ->
+        :stuck
 
-  defp simplify_flex_rigid(_flex, _rigid, _state, _rest), do: :stuck
+      var not in rigid.fvars ->
+        if flex.args == [] and flex.bvars == [], do: bind(var, rigid, state, rest), else: :stuck
+
+      rigid_occurrence?(var, rigid) ->
+        fail(state, :occurs, "#{Formatter.format!(var)} occurs in target")
+
+      # The occurrence may be in an argument that a binding discards.
+      true ->
+        :stuck
+    end
+  end
+
+  # Whether the term is a variable in η-long form, possibly below binders it
+  # does not use: λx̄ ȳ. X ȳ, the head applied to exactly the innermost
+  # binders in their order. Returns the number of the binders x̄.
+  @spec eta_variable(Term.t()) :: {:ok, non_neg_integer()} | :error
+  defp eta_variable(%Term{head: %{kind: :fv}, args: args, bvars: bvars}) do
+    arity = length(args)
+    unused = length(bvars) - arity
+    innermost = Enum.to_list(arity..1//-1)
+
+    if unused >= 0 and Enum.map(args, &Fragment.outer_bvar_index/1) == innermost,
+      do: {:ok, unused},
+      else: :error
+  end
+
+  # Whether `var` occurs in the rigid term without arguments (as λx̄ ȳ. X ȳ)
+  # and below rigid heads only. An instance of the term then contains the
+  # instance of the variable as a proper part, so the two are not equal:
+  # X = f X has no solution. Below a variable, or applied, the occurrence
+  # proves nothing: X = f (F X) and X = λy. y (X (λz. a)) have solutions.
+  @spec rigid_occurrence?(Declaration.free_var_t(), Term.t()) :: boolean()
+  defp rigid_occurrence?(var, %Term{args: args}) do
+    {found?, _seen} = rigid_occurrence_in(args, var, MapSet.new())
+    found?
+  end
+
+  # `seen` holds the subterms already searched: terms are shared.
+  defp rigid_occurrence_in(arg_ids, var, seen) do
+    Enum.reduce_while(arg_ids, {false, seen}, fn id, {false, seen} ->
+      term = TF.get_term!(id)
+
+      cond do
+        MapSet.member?(seen, id) or var not in term.fvars ->
+          {:cont, {false, seen}}
+
+        term.head.kind == :fv ->
+          if term.head == var and eta_variable(term) != :error,
+            do: {:halt, {true, seen}},
+            else: {:cont, {false, MapSet.put(seen, id)}}
+
+        true ->
+          case rigid_occurrence_in(term.args, var, MapSet.put(seen, id)) do
+            {true, seen} -> {:halt, {true, seen}}
+            {false, seen} -> {:cont, {false, seen}}
+          end
+      end
+    end)
+  end
 
   defp bind(var, right_term, state, rest_pairs) do
-    if var in right_term.fvars do
-      fail(state, :occurs, "#{Formatter.format!(var)} occurs in target")
-    else
-      new_subst = Substitution.new(var, right_term.id)
-      new_state = apply_substitution(new_subst, state, rest_pairs)
-      {:next, record_step(:bind, new_state, fn -> Tracer.format_subst(new_subst) end)}
-    end
+    new_subst = Substitution.new(var, right_term.id)
+    new_state = apply_substitution(new_subst, state, rest_pairs)
+    {:next, record_step(:bind, new_state, fn -> Tracer.format_subst(new_subst) end)}
   end
 
   defp fail(state, rule) do

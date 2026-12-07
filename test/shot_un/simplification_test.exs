@@ -4,6 +4,7 @@ defmodule ShotUn.SimplificationTest do
   import ShotDs.Hol.Definitions
   import ShotDs.Hol.Dsl
 
+  alias ShotDs.Data.Type
   alias ShotDs.Stt.Semantics
   alias ShotDs.Stt.TermFactory, as: TF
   alias ShotUn.UnifSolution
@@ -85,6 +86,60 @@ defmodule ShotUn.SimplificationTest do
 
       # After the one binding allowed, b = a or a = b is a clash.
       assert {:complete, []} == ShotUn.unify_deepening(pairs, first_depth: 1, max_depth: 1)
+    end
+  end
+
+  describe "occurs check" do
+    test "X = f X fails without search" do
+      x = TF.make_free_var_term("X", type_i())
+      assert {:complete, []} == decide({x, app(f(), x)})
+      assert {:complete, []} == decide({app(g(), [a(), app(f(), x)]), x})
+    end
+
+    test "X = c X fails without search for a variable of function type" do
+      x = TF.make_free_var_term("X", type_ii())
+      c = TF.make_const_term("c", Type.new(:i, [type_ii(), type_i()]))
+
+      # λy. X y = λy. c (λz. X z) y
+      assert {:complete, []} == decide({x, lambda(type_i(), fn y -> app(c, [x, y]) end)})
+    end
+
+    test "an occurrence below another variable does not fail: X = f (F X)" do
+      x = TF.make_free_var_term("X", type_i())
+      z = TF.make_free_var_term("F", type_ii())
+      pair = {x, app(f(), app(z, x))}
+
+      # F may discard its argument: F = λz. a, X = f a.
+      assert [_ | _] = Enum.to_list(ShotUn.unify(pair))
+      assert {_status, [_ | _]} = decide(pair)
+
+      assert {:complete, solutions} = decide([pair, {app(z, b()), a()}])
+      assert_unifiers([pair, {app(z, b()), a()}], solutions)
+
+      assert Enum.any?(solutions, fn %UnifSolution{substitutions: substs} ->
+               Enum.any?(substs, &(&1.fvar.name == "X" and &1.term_id == app(f(), a())))
+             end)
+    end
+
+    test "an applied occurrence does not fail: X = λy. y (X (λz. a))" do
+      x = TF.make_free_var_term("X", Type.new(:i, type_ii()))
+      right = lambda(type_ii(), fn y -> app(y, app(x, lambda(type_i(), fn _z -> a() end))) end)
+
+      assert {_status, solutions} = decide({x, right})
+      assert_unifiers([{x, right}], solutions)
+
+      # λy. y a
+      assert Enum.any?(solutions, fn %UnifSolution{substitutions: [%{term_id: id}]} ->
+               id == lambda(type_ii(), fn y -> app(y, a()) end)
+             end)
+    end
+
+    test "F (f a) = f (F a) keeps its unifiers" do
+      x = TF.make_free_var_term("F", type_ii())
+      pair = {app(x, app(f(), a())), app(f(), app(x, a()))}
+
+      assert {:limit_reached, solutions} = ShotUn.unify_deepening(pair, limit: 4)
+      assert_unifiers([pair], solutions)
     end
   end
 end
