@@ -60,6 +60,8 @@ defmodule ShotUn do
   returns) so that the trace is complete.
   """
 
+  import Bitwise
+
   alias ShotDs.Util.Formatter
   alias ShotDs.Data.{Declaration, Substitution, Term}
   alias ShotDs.Stt.TermFactory, as: TF
@@ -398,7 +400,7 @@ defmodule ShotUn do
   # Enough solutions end the search, whatever the last branch did: the next
   # round would only find them again.
   defp collect_solutions(_stack, _scope, _cut?, found, %{limit: limit})
-       when length(found) >= limit,
+       when is_integer(limit) and length(found) >= limit,
        do: {:limit_reached, Enum.reverse(found)}
 
   defp collect_solutions([], _scope, true, found, _bounds),
@@ -754,9 +756,10 @@ defmodule ShotUn do
        do: :stuck
 
   defp check_bound_variables(%Term{bvars: bvars} = flex, rigid, state) do
-    offered = loose_indices(flex.args, length(bvars))
+    all = (1 <<< length(bvars)) - 1
+    lacking = all &&& bnot(loose_mask(flex.args, all))
 
-    if MapSet.size(offered) < length(bvars) and keeps_other?(rigid, offered),
+    if lacking != 0 and keeps_any?(rigid, lacking),
       do:
         fail(
           state,
@@ -766,76 +769,68 @@ defmodule ShotUn do
       else: :stuck
   end
 
-  # The bound variables of the `binders` enclosing binders that occur in the
-  # terms, as de Bruijn indices relative to these terms. A term is looked at
-  # once for every number of binders above it (terms are shared), and the
-  # search ends when all of them are found.
-  @spec loose_indices([Term.term_id()], non_neg_integer()) :: MapSet.t(pos_integer())
-  defp loose_indices(ids, binders) do
-    {found, _seen} = collect_loose(ids, 0, binders, {MapSet.new(), MapSet.new()})
+  # The bound variables of the enclosing binders that occur in the terms, as
+  # a bit mask: bit i - 1 stands for the de Bruijn index i relative to these
+  # terms, and `all` has the bits of all enclosing binders. A term is looked
+  # at once for every number of binders above it (terms are shared), and
+  # the search ends when all of them are found.
+  @spec loose_mask([Term.term_id()], non_neg_integer()) :: non_neg_integer()
+  defp loose_mask(ids, all) do
+    {found, _seen} = collect_loose(ids, 0, all, {0, %{}})
     found
   end
 
-  defp collect_loose(ids, above, binders, acc) do
+  defp collect_loose(ids, above, all, acc) do
     Enum.reduce_while(ids, acc, fn id, {found, seen} = acc ->
       cond do
-        MapSet.size(found) == binders ->
+        found == all ->
           {:halt, acc}
 
-        MapSet.member?(seen, {id, above}) ->
+        is_map_key(seen, {id, above}) ->
           {:cont, acc}
 
         true ->
           %Term{bvars: bvars, head: head, args: args} = TF.get_term!(id)
           below = above + length(bvars)
-          found = add_loose(found, head, below, binders)
-          {:cont, collect_loose(args, below, binders, {found, MapSet.put(seen, {id, above})})}
+          found = found ||| (index_bit(head, below) &&& all)
+          {:cont, collect_loose(args, below, all, {found, Map.put(seen, {id, above}, true)})}
       end
     end)
   end
 
-  # A bound-variable head whose de Bruijn index reaches beyond the `below`
-  # binders between it and the terms the search started from, into the
-  # `binders` enclosing ones.
-  defp add_loose(found, %{kind: :bv, name: index}, below, binders)
-       when index > below and index - below <= binders,
-       do: MapSet.put(found, index - below)
+  # The bit of a bound-variable head whose de Bruijn index reaches beyond
+  # the `below` binders between it and the terms the search started from.
+  defp index_bit(%{kind: :bv, name: index}, below) when index > below,
+    do: 1 <<< (index - below - 1)
 
-  defp add_loose(found, _head, _below, _binders), do: found
+  defp index_bit(_head, _below), do: 0
 
   # Whether the rigid term has, below rigid heads only, one of its outer
-  # bound variables that is not in `offered` (de Bruijn indices relative to
-  # the body of the term). A free variable at a head ends the path.
-  @spec keeps_other?(Term.t(), MapSet.t(pos_integer())) :: boolean()
-  defp keeps_other?(%Term{bvars: bvars, head: head, args: args}, offered) do
-    # The indices of the outer bound variables that the flex side lacks.
-    lacking = MapSet.difference(MapSet.new(1..length(bvars)//1), offered)
-    kept_at?(head, 0, lacking) or keeps_other_in?(args, 0, lacking, MapSet.new()) == true
+  # bound variables in the mask `lacking`. A free variable at a head ends
+  # the path.
+  @spec keeps_any?(Term.t(), pos_integer()) :: boolean()
+  defp keeps_any?(%Term{head: head, args: args}, lacking) do
+    (index_bit(head, 0) &&& lacking) != 0 or keeps_any_in?(args, 0, lacking, %{}) == true
   end
 
-  defp kept_at?(%{kind: :bv, name: index}, below, lacking) when index > below,
-    do: MapSet.member?(lacking, index - below)
+  # Returns `true`, or the `{term, binders above}` already searched.
+  defp keeps_any_in?([], _above, _lacking, seen), do: seen
 
-  defp kept_at?(_head, _below, _lacking), do: false
-
-  # Returns `true`, or the set of `{term, binders above}` already searched.
-  defp keeps_other_in?([], _above, _lacking, seen), do: seen
-
-  defp keeps_other_in?([id | ids], above, lacking, seen) do
+  defp keeps_any_in?([id | ids], above, lacking, seen) do
     %Term{bvars: bvars, head: head, args: args} = TF.get_term!(id)
     below = above + length(bvars)
 
     cond do
-      head.kind == :fv or MapSet.member?(seen, {id, above}) ->
-        keeps_other_in?(ids, above, lacking, seen)
+      head.kind == :fv or is_map_key(seen, {id, above}) ->
+        keeps_any_in?(ids, above, lacking, seen)
 
-      kept_at?(head, below, lacking) ->
+      (index_bit(head, below) &&& lacking) != 0 ->
         true
 
       true ->
-        with %MapSet{} = seen <-
-               keeps_other_in?(args, below, lacking, MapSet.put(seen, {id, above})),
-             do: keeps_other_in?(ids, above, lacking, seen)
+        with seen when is_map(seen) <-
+               keeps_any_in?(args, below, lacking, Map.put(seen, {id, above}, true)),
+             do: keeps_any_in?(ids, above, lacking, seen)
     end
   end
 
@@ -860,41 +855,29 @@ defmodule ShotUn do
   # proves nothing: X = f (F X) and X = λy. y (X (λz. a)) have solutions.
   @spec rigid_occurrence?(Declaration.free_var_t(), Term.t()) :: boolean()
   defp rigid_occurrence?(var, %Term{args: args}) do
-    search_rigid(args, MapSet.new(), fn %Term{head: head, fvars: fvars} = term ->
-      cond do
-        var not in fvars -> :skip
-        head.kind != :fv -> :descend
-        head == var and eta_variable(term) != :error -> :found
-        true -> :skip
-      end
-    end)
-  end
-
-  # Depth-first search through the terms and their arguments. `visit` says
-  # for a term whether it is what is looked for (`:found`), whether its
-  # arguments are to be searched (`:descend`) or not (`:skip`). `seen` holds
-  # the terms already searched: terms are shared, and what `visit` says
-  # depends on the term alone.
-  @spec search_rigid([Term.term_id()], MapSet.t(), (Term.t() -> :found | :descend | :skip)) ::
-          boolean()
-  defp search_rigid(ids, seen, visit) do
-    {found?, _seen} = do_search_rigid(ids, seen, visit)
+    {found?, _seen} = occurrence_in(args, var, %{})
     found?
   end
 
-  defp do_search_rigid([], seen, _visit), do: {false, seen}
+  # `seen` holds the terms already searched: terms are shared, and whether
+  # a term is such an occurrence depends on the term alone.
+  defp occurrence_in([], _var, seen), do: {false, seen}
 
-  defp do_search_rigid([id | ids], seen, visit) do
-    case if(MapSet.member?(seen, id), do: :skip, else: visit.(TF.get_term!(id))) do
-      :found ->
-        {true, seen}
+  defp occurrence_in([id | ids], var, seen) do
+    %Term{head: head, args: args, fvars: fvars} = term = TF.get_term!(id)
 
-      :skip ->
-        do_search_rigid(ids, MapSet.put(seen, id), visit)
+    cond do
+      is_map_key(seen, id) or var not in fvars ->
+        occurrence_in(ids, var, seen)
 
-      :descend ->
-        with {false, seen} <- do_search_rigid(TF.get_term!(id).args, MapSet.put(seen, id), visit),
-             do: do_search_rigid(ids, seen, visit)
+      head.kind == :fv ->
+        if head == var and eta_variable(term) != :error,
+          do: {true, seen},
+          else: occurrence_in(ids, var, Map.put(seen, id, true))
+
+      true ->
+        with {false, seen} <- occurrence_in(args, var, Map.put(seen, id, true)),
+             do: occurrence_in(ids, var, seen)
     end
   end
 
