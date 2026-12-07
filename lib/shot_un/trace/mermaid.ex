@@ -241,6 +241,7 @@ defmodule ShotUn.Trace.Mermaid do
   defp rule_name(:decompose_bv), do: "decompose (bv)"
   defp rule_name(:bind), do: "bind"
   defp rule_name(:flex_flex), do: "flex-flex defer"
+  defp rule_name(:flex_rigid), do: "flex-rigid defer"
   defp rule_name(:imitation), do: "imitation"
   defp rule_name(:projection), do: "projection"
   defp rule_name(:invert), do: "invert"

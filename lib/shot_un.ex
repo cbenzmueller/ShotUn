@@ -49,7 +49,7 @@ defmodule ShotUn do
   @typep search_state :: %{
            pairs: [term_pair()],
            substs: [Substitution.t()],
-           flex: [term_pair()],
+           postponed: [term_pair()],
            depth: non_neg_integer(),
            trace_id: non_neg_integer() | nil
          }
@@ -301,7 +301,7 @@ defmodule ShotUn do
     initial_state = %{
       pairs: term_pairs,
       substs: [],
-      flex: [],
+      postponed: [],
       depth: depth,
       trace_id: root_id
     }
@@ -458,47 +458,87 @@ defmodule ShotUn do
   end
 
   @spec step(search_state()) :: step_t()
-  defp step(%{depth: 0, trace_id: parent}) do
-    _ = Tracer.record_fail(parent, :depth_exhausted)
-    :cut
-  end
+  # No pair is left to simplify. The pairs with a variable at a head were put
+  # aside; a binding made since may have turned some of them into pairs
+  # between rigid terms, and these come first. Then the search branches on
+  # the oldest flex-rigid pair, and if there is none, the flex-flex pairs
+  # are returned with the substitutions.
+  defp step(%{pairs: [], postponed: postponed} = state) do
+    case classify_postponed(postponed) do
+      {[], [], flex_flex} ->
+        solved(state, flex_flex)
 
-  defp step(%{pairs: [], substs: substs, flex: flex, trace_id: parent}) do
-    _ =
-      Tracer.record(parent, fn ->
-        %{
-          kind: :solution,
-          rule: :solved,
-          substs: Tracer.format_substs(substs),
-          flex: Tracer.format_pairs(flex)
-        }
-      end)
+      {[], flex_rigid, _flex_flex} ->
+        oldest = List.last(flex_rigid)
+        resume(oldest, %{state | postponed: List.delete(postponed, oldest)})
 
-    {:solution, %UnifSolution{substitutions: substs, flex_pairs: flex}}
+      {rigid, _flex_rigid, _flex_flex} ->
+        {:next, %{state | pairs: Enum.reverse(rigid), postponed: postponed -- rigid}}
+    end
   end
 
   defp step(%{pairs: [{left_id, right_id} | rest]} = state) do
     if left_id == right_id do
-      new_id =
-        Tracer.record(state.trace_id, fn ->
-          %{
-            kind: :step,
-            rule: :trivial,
-            pairs: Tracer.format_pairs(rest),
-            substs: Tracer.format_substs(state.substs),
-            flex: Tracer.format_pairs(state.flex),
-            depth: state.depth,
-            note: Tracer.format_term(left_id)
-          }
-        end)
-
-      {:next, %{state | pairs: rest, trace_id: new_id}}
+      {:next,
+       record_step(:trivial, %{state | pairs: rest}, fn -> Tracer.format_term(left_id) end)}
     else
       left = TF.get_term!(left_id)
       right = TF.get_term!(right_id)
 
       evaluate_pair(left, right, state, rest)
     end
+  end
+
+  # The bindings made since a flex-rigid pair was postponed may allow to
+  # solve it without a choice; otherwise the search branches on it.
+  defp resume({l_id, r_id}, state) do
+    {flex, rigid} =
+      case TF.get_term!(l_id) do
+        %Term{head: %{kind: :fv}} = left -> {left, TF.get_term!(r_id)}
+        right -> {TF.get_term!(r_id), right}
+      end
+
+    with :stuck <- simplify_flex_rigid(flex, rigid, state, []),
+         do: branch({flex.id, rigid.id}, state)
+  end
+
+  # A state at depth 0 is still simplified, so that a clash is a failure and
+  # not a branch given up; it yields no solution and does not branch.
+  defp solved(%{depth: 0} = state, _flex_flex), do: cut(state)
+
+  defp solved(%{substs: substs, trace_id: parent}, flex_flex) do
+    _ =
+      Tracer.record(parent, fn ->
+        %{
+          kind: :solution,
+          rule: :solved,
+          substs: Tracer.format_substs(substs),
+          flex: Tracer.format_pairs(flex_flex)
+        }
+      end)
+
+    {:solution, %UnifSolution{substitutions: substs, flex_pairs: flex_flex}}
+  end
+
+  defp cut(%{trace_id: parent}) do
+    _ = Tracer.record_fail(parent, :depth_exhausted)
+    :cut
+  end
+
+  # Splits the postponed pairs, under the bindings made so far, into those
+  # between rigid terms, the flex-rigid and the flex-flex ones; each list
+  # keeps the order (the latest first). A pair that a binding has made
+  # trivial is dropped.
+  defp classify_postponed(postponed) do
+    List.foldr(postponed, {[], [], []}, fn {l_id, r_id} = pair, {rigid, flex_rigid, flex_flex} ->
+      case {l_id == r_id, TF.get_term!(l_id).head.kind, TF.get_term!(r_id).head.kind} do
+        {true, _, _} -> {rigid, flex_rigid, flex_flex}
+        {false, :fv, :fv} -> {rigid, flex_rigid, [pair | flex_flex]}
+        {false, :fv, _} -> {rigid, [pair | flex_rigid], flex_flex}
+        {false, _, :fv} -> {rigid, [pair | flex_rigid], flex_flex}
+        {false, _, _} -> {[pair | rigid], flex_rigid, flex_flex}
+      end
+    end)
   end
 
   @spec evaluate_pair(Term.t(), Term.t(), search_state(), [term_pair()]) :: step_t()
@@ -517,7 +557,8 @@ defmodule ShotUn do
        ) do
     case Internal.decompose(left, right) do
       {:ok, new_pairs} ->
-        record_step_next(:decompose_const, new_pairs ++ rest, state, Formatter.format!(c))
+        {:next,
+         record_step(:decompose_const, %{state | pairs: new_pairs ++ rest}, Formatter.format!(c))}
 
       :error ->
         fail(state, :no_decompose, "head=#{Formatter.format!(c)}")
@@ -533,8 +574,11 @@ defmodule ShotUn do
        ) do
     if Internal.same_bound_slot?(left, left_head, right, right_head) do
       case Internal.decompose(left, right) do
-        {:ok, new_pairs} -> record_step_next(:decompose_bv, new_pairs ++ rest, state, nil)
-        :error -> fail(state, :no_decompose)
+        {:ok, new_pairs} ->
+          {:next, record_step(:decompose_bv, %{state | pairs: new_pairs ++ rest}, nil)}
+
+        :error ->
+          fail(state, :no_decompose)
       end
     else
       fail(state, :rigid_clash, "different bound-variable slots")
@@ -542,67 +586,25 @@ defmodule ShotUn do
   end
 
   # Case: flex-flex
-  defp evaluate_pair(%Term{head: %{kind: :fv}}, %Term{head: %{kind: :fv}}, state, rest) do
-    [{l_id, r_id} | _] = state.pairs
-    new_flex = [{l_id, r_id} | state.flex]
-
-    new_id =
-      Tracer.record(state.trace_id, fn ->
-        %{
-          kind: :step,
-          rule: :flex_flex,
-          pairs: Tracer.format_pairs(rest),
-          substs: Tracer.format_substs(state.substs),
-          flex: Tracer.format_pairs(new_flex),
-          depth: state.depth,
-          note: "deferred " <> Tracer.format_term(l_id) <> " =? " <> Tracer.format_term(r_id)
-        }
-      end)
-
-    {:next, %{state | pairs: rest, flex: new_flex, trace_id: new_id}}
-  end
-
-  # Case: bind left
   defp evaluate_pair(
-         %Term{head: %{kind: :fv} = var, args: [], bvars: []},
-         right,
+         %Term{head: %{kind: :fv}} = left,
+         %Term{head: %{kind: :fv}} = right,
          state,
          rest
        ),
-       do: bind(var, right, state, rest)
+       do: postpone(:flex_flex, {left.id, right.id}, state, rest)
 
-  # Case: bind right
-  defp evaluate_pair(
-         left,
-         %Term{head: %{kind: :fv} = var, args: [], bvars: []},
-         state,
-         rest
-       ),
-       do: bind(var, left, state, rest)
-
-  # Case: flex-rigid
-  defp evaluate_pair(%Term{head: %{kind: :fv}}, %Term{head: %{kind: :co}}, state, rest),
-    do: do_bindings([:imitation, :projection], state, rest)
-
-  # Case: rigid-flex
-  defp evaluate_pair(%Term{head: %{kind: :co}}, %Term{head: %{kind: :fv}}, state, rest) do
-    [{l_id, r_id} | _] = state.pairs
-
-    do_bindings(
-      [:imitation, :projection],
-      %{state | pairs: [{r_id, l_id} | rest]},
-      rest
-    )
+  # Case: flex-rigid and rigid-flex. Imitation and projection are a choice,
+  # so unless the pair can be solved without one it waits until no pair is
+  # left that can be simplified.
+  defp evaluate_pair(%Term{head: %{kind: :fv}} = flex, %Term{} = rigid, state, rest) do
+    with :stuck <- simplify_flex_rigid(flex, rigid, state, rest),
+         do: postpone(:flex_rigid, {flex.id, rigid.id}, state, rest)
   end
 
-  # Case: flex-bound
-  defp evaluate_pair(%Term{head: %{kind: :fv}}, %Term{head: %{kind: :bv}}, state, rest),
-    do: do_bindings([:projection], state, rest)
-
-  # Case: Bound-flex
-  defp evaluate_pair(%Term{head: %{kind: :bv}}, %Term{head: %{kind: :fv}}, state, rest) do
-    [{l_id, r_id} | _] = state.pairs
-    do_bindings([:projection], %{state | pairs: [{r_id, l_id} | rest]}, rest)
+  defp evaluate_pair(%Term{} = rigid, %Term{head: %{kind: :fv}} = flex, state, rest) do
+    with :stuck <- simplify_flex_rigid(flex, rigid, state, rest),
+         do: postpone(:flex_rigid, {flex.id, rigid.id}, state, rest)
   end
 
   # Rest cases: incompatible rigid heads etc.
@@ -612,53 +614,62 @@ defmodule ShotUn do
   # FURTHER HELPERS
   ##############################################################################
 
-  defp record_step_next(rule, next_pairs, state, note) do
+  # Records the step that led to `state` and returns the state with the id
+  # of the recorded node. The work list shown is the pairs still to simplify
+  # followed by the postponed flex-rigid pairs, the oldest first. `rule` and
+  # `note` may be thunks, which are only called when tracing is active.
+  defp record_step(rule, state, note) do
     new_id =
       Tracer.record(state.trace_id, fn ->
+        {_rigid, flex_rigid, flex_flex} = classify_postponed(state.postponed)
+
         %{
           kind: :step,
-          rule: rule,
-          pairs: Tracer.format_pairs(next_pairs),
+          rule: force(rule),
+          pairs: Tracer.format_pairs(state.pairs ++ Enum.reverse(flex_rigid)),
           substs: Tracer.format_substs(state.substs),
-          flex: Tracer.format_pairs(state.flex),
+          flex: Tracer.format_pairs(flex_flex),
           depth: state.depth,
-          note: note
+          note: force(note)
         }
       end)
 
-    {:next, %{state | pairs: next_pairs, trace_id: new_id}}
+    %{state | trace_id: new_id}
+  end
+
+  defp force(thunk) when is_function(thunk, 0), do: thunk.()
+  defp force(value), do: value
+
+  defp postpone(rule, {l_id, r_id} = pair, state, rest) do
+    new_state = %{state | pairs: rest, postponed: [pair | state.postponed]}
+
+    note = fn -> "deferred " <> Tracer.format_term(l_id) <> " =? " <> Tracer.format_term(r_id) end
+    {:next, record_step(rule, new_state, note)}
   end
 
   defp apply_substitution(new_subst, state, rest_pairs) do
-    updated_substs = Semantics.add_subst!(state.substs, new_subst)
-
-    updated_pairs =
-      Enum.map(rest_pairs, fn {l_id, r_id} ->
+    apply_to = fn pairs ->
+      Enum.map(pairs, fn {l_id, r_id} ->
         {Semantics.subst!(new_subst, l_id), Semantics.subst!(new_subst, r_id)}
       end)
-
-    {remaining_flex, migrated_pairs} =
-      Enum.reduce(state.flex, {[], []}, fn {l_id, r_id}, {flex_acc, pairs_acc} ->
-        new_l = Semantics.subst!(new_subst, l_id)
-        new_r = Semantics.subst!(new_subst, r_id)
-
-        l_head_kind = TF.get_term!(new_l).head.kind
-        r_head_kind = TF.get_term!(new_r).head.kind
-
-        if l_head_kind == :fv and r_head_kind == :fv do
-          {[{new_l, new_r} | flex_acc], pairs_acc}
-        else
-          {flex_acc, [{new_l, new_r} | pairs_acc]}
-        end
-      end)
+    end
 
     %{
       state
-      | substs: updated_substs,
-        pairs: migrated_pairs ++ updated_pairs,
-        flex: remaining_flex
+      | substs: Semantics.add_subst!(state.substs, new_subst),
+        pairs: apply_to.(rest_pairs),
+        postponed: apply_to.(state.postponed)
     }
   end
+
+  # What can be done with a flex-rigid pair without a choice: a step, or
+  # `:stuck` when only imitation and projection are left.
+  @spec simplify_flex_rigid(Term.t(), Term.t(), search_state(), [term_pair()]) ::
+          step_t() | :stuck
+  defp simplify_flex_rigid(%Term{head: var, args: [], bvars: []}, rigid, state, rest),
+    do: bind(var, rigid, state, rest)
+
+  defp simplify_flex_rigid(_flex, _rigid, _state, _rest), do: :stuck
 
   defp bind(var, right_term, state, rest_pairs) do
     if var in right_term.fvars do
@@ -666,22 +677,7 @@ defmodule ShotUn do
     else
       new_subst = Substitution.new(var, right_term.id)
       new_state = apply_substitution(new_subst, state, rest_pairs)
-      new_id = Tracer.record(state.trace_id, build_bind_attrs(new_state, new_subst))
-      {:next, %{new_state | trace_id: new_id}}
-    end
-  end
-
-  defp build_bind_attrs(new_state, new_subst) do
-    fn ->
-      %{
-        kind: :step,
-        rule: :bind,
-        pairs: Tracer.format_pairs(new_state.pairs),
-        substs: Tracer.format_substs(new_state.substs),
-        flex: Tracer.format_pairs(new_state.flex),
-        depth: new_state.depth,
-        note: Tracer.format_subst(new_subst)
-      }
+      {:next, record_step(:bind, new_state, fn -> Tracer.format_subst(new_subst) end)}
     end
   end
 
@@ -695,55 +691,39 @@ defmodule ShotUn do
     :fail
   end
 
-  # Generates imitation/projection branches and returns them as a list of new
-  # states, each carrying its own trace_id pointing at the recorded child.
-  defp do_bindings(binding_types, state, rest_pairs) do
-    [{flex_id, rigid_id} | _] = state.pairs
-
+  # Branches on a flex-rigid pair: generates the imitation/projection
+  # bindings and returns one new state for each, carrying its own trace_id
+  # pointing at the recorded child.
+  defp branch({flex_id, rigid_id} = pair, state) do
     flex_head = TF.get_term!(flex_id).head
     rigid_head = TF.get_term!(rigid_id).head
 
+    binding_types = if rigid_head.kind == :co, do: [:imitation, :projection], else: [:projection]
     substs = Bindings.generic_binding(flex_head, rigid_head, binding_types)
 
-    case substs do
-      [] ->
+    cond do
+      substs == [] ->
         fail(state, :dead_end, "no #{Enum.join(binding_types, "/")} candidate matches goal type")
 
-      _ ->
-        new_branches =
-          Enum.map(
-            substs,
-            &build_binding_branch(&1, state, flex_id, rigid_id, rigid_head, rest_pairs)
-          )
+      state.depth == 0 ->
+        cut(state)
 
-        {:branch, new_branches}
+      true ->
+        {:branch, Enum.map(substs, &build_binding_branch(&1, state, pair, rigid_head))}
     end
   end
 
-  defp build_binding_branch(subst, state, flex_id, rigid_id, rigid_head, rest_pairs) do
+  defp build_binding_branch(subst, state, pair, rigid_head) do
     branch_state =
-      state
-      |> then(&apply_substitution(subst, &1, [{flex_id, rigid_id} | rest_pairs]))
+      subst
+      |> apply_substitution(state, [pair])
       |> Map.update!(:depth, &(&1 - 1))
 
-    new_id =
-      Tracer.record(state.trace_id, build_branch_attrs(branch_state, subst, rigid_head))
-
-    %{branch_state | trace_id: new_id}
-  end
-
-  defp build_branch_attrs(branch_state, subst, rigid_head) do
-    fn ->
-      %{
-        kind: :step,
-        rule: classify_binding(subst, rigid_head),
-        pairs: Tracer.format_pairs(branch_state.pairs),
-        substs: Tracer.format_substs(branch_state.substs),
-        flex: Tracer.format_pairs(branch_state.flex),
-        depth: branch_state.depth,
-        note: Tracer.format_subst(subst)
-      }
-    end
+    record_step(
+      fn -> classify_binding(subst, rigid_head) end,
+      branch_state,
+      fn -> Tracer.format_subst(subst) end
+    )
   end
 
   defp classify_binding(subst, rigid_head) do
