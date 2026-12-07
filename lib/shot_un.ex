@@ -72,6 +72,7 @@ defmodule ShotUn do
            substs: [Substitution.t()],
            postponed: [term_pair()],
            depth: non_neg_integer(),
+           exact?: boolean(),
            trace_id: non_neg_integer() | nil
          }
   @typep step_t ::
@@ -280,7 +281,7 @@ defmodule ShotUn do
     Stream.resource(
       fn ->
         TF.start_scratchpad()
-        initial_search(term_pairs, depth)
+        initial_search(term_pairs, depth, false)
       end,
       fn {stack, scope} = acc ->
         case explore_branch(stack, false, :infinity) do
@@ -298,8 +299,9 @@ defmodule ShotUn do
   end
 
   # The stack with the initial state, and the free variables of the problem:
-  # a solution is restricted to these.
-  defp initial_search(term_pairs, depth) do
+  # a solution is restricted to these. `exact?` says whether the search has
+  # to tell a branch given up at the depth bound from one that fails.
+  defp initial_search(term_pairs, depth, exact?) do
     initial_scope =
       for {l_id, r_id} <- term_pairs,
           id <- [l_id, r_id],
@@ -324,6 +326,7 @@ defmodule ShotUn do
       substs: [],
       postponed: [],
       depth: depth,
+      exact?: exact?,
       trace_id: root_id
     }
 
@@ -375,7 +378,7 @@ defmodule ShotUn do
     TF.start_scratchpad()
 
     try do
-      {stack, scope} = initial_search(term_pairs, depth)
+      {stack, scope} = initial_search(term_pairs, depth, true)
       result = collect_solutions(stack, scope, false, [], bounds)
       {result, if(vis?, do: collect_trace())}
     after
@@ -479,6 +482,12 @@ defmodule ShotUn do
   end
 
   @spec step(search_state()) :: step_t()
+  # A state at depth 0 yields no solution and does not branch. Where the
+  # status of the search is asked for it is still simplified, so that a
+  # clash there is a failure and not a branch given up; the stream of
+  # `unify/3` has no use for the difference.
+  defp step(%{depth: 0, exact?: false} = state), do: cut(state)
+
   # No pair is left to simplify. The pairs with a variable at a head were put
   # aside; a binding made since may have turned some of them into pairs
   # between rigid terms, and these come first. Then the search branches on
@@ -523,8 +532,6 @@ defmodule ShotUn do
          do: branch({flex.id, rigid.id}, state)
   end
 
-  # A state at depth 0 is still simplified, so that a clash is a failure and
-  # not a branch given up; it yields no solution and does not branch.
   defp solved(%{depth: 0} = state, _flex_flex), do: cut(state)
 
   defp solved(%{substs: substs, trace_id: parent}, flex_flex) do
