@@ -27,6 +27,27 @@ defmodule ShotUn do
   See `ShotUn.Pattern`, `ShotUn.Matching` and `ShotUn.Fragment` for
   details on the individual algorithms and the fragment classifiers.
 
+  ## Pre-unification
+
+  What needs no choice is done first: rigid-rigid pairs are decomposed, a
+  variable is bound to a term it does not occur in, and pairs with a
+  variable at a head are postponed. The search branches only when nothing
+  else is left, and then on the oldest flex-rigid pair (imitation before
+  the projections). Three clashes are found without search, each because
+  no instance can make the two sides equal:
+
+    * `X = t` where `X` occurs in `t` without arguments and below rigid
+      heads only (an occurrence below another variable, or an applied one,
+      is no clash: `X = f (F X)` is solvable);
+    * a flex-rigid pair `λx̄. X s̄ = λx̄. h t̄` whose rigid side keeps, below
+      rigid heads only, one of the `x̄` that occurs nowhere in `s̄`;
+    * the usual clashes of rigid heads and of types.
+
+  The depth of `unify/3` bounds the number of imitation and projection
+  bindings on a branch (a state at depth 0 yields no solution). The stream
+  does not say whether a branch was given up at the bound;
+  `unify_deepening/2` does, and it chooses the bound itself.
+
   ## Visualisation
 
   Every public entry point accepts a `vis: true` option that wraps the
@@ -760,50 +781,54 @@ defmodule ShotUn do
         true ->
           %Term{bvars: bvars, head: head, args: args} = TF.get_term!(id)
           below = above + length(bvars)
-          found = add_loose(found, head, below)
+          found = add_loose(found, head, below, binders)
           {:cont, collect_loose(args, below, binders, {found, MapSet.put(seen, {id, above})})}
       end
     end)
   end
 
   # A bound-variable head whose de Bruijn index reaches beyond the `below`
-  # binders between it and the terms the search started from.
-  defp add_loose(found, %{kind: :bv, name: index}, below) when index > below,
-    do: MapSet.put(found, index - below)
+  # binders between it and the terms the search started from, into the
+  # `binders` enclosing ones.
+  defp add_loose(found, %{kind: :bv, name: index}, below, binders)
+       when index > below and index - below <= binders,
+       do: MapSet.put(found, index - below)
 
-  defp add_loose(found, _head, _below), do: found
+  defp add_loose(found, _head, _below, _binders), do: found
 
   # Whether the rigid term has, below rigid heads only, one of its outer
   # bound variables that is not in `offered` (de Bruijn indices relative to
   # the body of the term). A free variable at a head ends the path.
   @spec keeps_other?(Term.t(), MapSet.t(pos_integer())) :: boolean()
-  defp keeps_other?(%Term{head: head, args: args}, offered) do
-    kept_at?(head, 0, offered) or keeps_other_in?(args, 0, offered, MapSet.new()) == true
+  defp keeps_other?(%Term{bvars: bvars, head: head, args: args}, offered) do
+    # The indices of the outer bound variables that the flex side lacks.
+    lacking = MapSet.difference(MapSet.new(1..length(bvars)//1), offered)
+    kept_at?(head, 0, lacking) or keeps_other_in?(args, 0, lacking, MapSet.new()) == true
   end
 
-  defp kept_at?(%{kind: :bv, name: index}, below, offered) when index > below,
-    do: not MapSet.member?(offered, index - below)
+  defp kept_at?(%{kind: :bv, name: index}, below, lacking) when index > below,
+    do: MapSet.member?(lacking, index - below)
 
-  defp kept_at?(_head, _below, _offered), do: false
+  defp kept_at?(_head, _below, _lacking), do: false
 
   # Returns `true`, or the set of `{term, binders above}` already searched.
-  defp keeps_other_in?([], _above, _offered, seen), do: seen
+  defp keeps_other_in?([], _above, _lacking, seen), do: seen
 
-  defp keeps_other_in?([id | ids], above, offered, seen) do
+  defp keeps_other_in?([id | ids], above, lacking, seen) do
     %Term{bvars: bvars, head: head, args: args} = TF.get_term!(id)
     below = above + length(bvars)
 
     cond do
       head.kind == :fv or MapSet.member?(seen, {id, above}) ->
-        keeps_other_in?(ids, above, offered, seen)
+        keeps_other_in?(ids, above, lacking, seen)
 
-      kept_at?(head, below, offered) ->
+      kept_at?(head, below, lacking) ->
         true
 
       true ->
         with %MapSet{} = seen <-
-               keeps_other_in?(args, below, offered, MapSet.put(seen, {id, above})),
-             do: keeps_other_in?(ids, above, offered, seen)
+               keeps_other_in?(args, below, lacking, MapSet.put(seen, {id, above})),
+             do: keeps_other_in?(ids, above, lacking, seen)
     end
   end
 
