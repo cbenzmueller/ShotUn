@@ -55,11 +55,27 @@ defmodule ShotUn do
          }
   @typep step_t ::
            :fail
+           | :cut
            | {:solution, UnifSolution.t()}
            | {:branch, [search_state()]}
            | {:next, search_state()}
 
   @type strategy :: :pre_unification | :auto | :pattern | :matching
+
+  @typedoc """
+  How a search of `unify_deepening/2` ended:
+
+    * `:complete` — the search space was exhausted and no branch was given
+      up at the depth bound: the solutions are all pre-unifiers, and an
+      empty list means that the problem is not unifiable;
+    * `:limit_reached` — the search stopped after `:limit` solutions;
+    * `:depth_exceeded` — branches were given up at `:max_depth`;
+    * `:timed_out` — the `:timeout` expired.
+  """
+  @type status :: :complete | :limit_reached | :depth_exceeded | :timed_out
+
+  @first_depth 6
+  @max_depth 4096
 
   @doc """
   Solves a higher-order unification problem.
@@ -97,6 +113,66 @@ defmodule ShotUn do
       end
 
     dispatch(resolved, term_pairs, depth, vis?)
+  end
+
+  @doc """
+  Pre-unification with a depth bound that grows: the search of `unify/3`
+  is run with the bounds #{@first_depth}, #{2 * @first_depth}, #{4 * @first_depth}, … until it ends without
+  having given up a branch at the bound, has found `:limit` solutions, runs
+  out of time, or has been run with `:max_depth`.
+
+  A unifier that takes many bindings is found without a bound guessed for
+  it, and one that takes few is found before the search goes deep
+  elsewhere. Each round starts anew; a round with a larger bound finds
+  what a smaller one found, so the solutions returned are those of the
+  last round, in its order.
+
+  Unlike `unify/3` this is eager and says how the search ended: it returns
+  `{status, solutions}`, see `t:status/0`. `opts` accepts:
+
+    * `:first_depth` — the first bound. Defaults to #{@first_depth}.
+    * `:max_depth` — the largest bound tried. Defaults to #{@max_depth}. With
+      `first_depth: d, max_depth: d` there is a single round, which is the
+      search of `unify(pairs, d)` together with its status.
+    * `:limit` — the number of solutions after which the search stops.
+      Defaults to `:infinity`.
+    * `:timeout` — milliseconds after which the search stops; it then
+      returns the solutions of the round it was in or of the one before,
+      whichever are more. Defaults to `:infinity`.
+    * `:vis` — when `true`, returns `{{status, solutions}, trace}` with
+      the trace of the last round.
+
+  A problem whose search has no end, such as one with infinitely many
+  pre-unifiers, needs a `:limit` or a `:timeout`.
+  """
+  @spec unify_deepening([term_pair()] | term_pair(), keyword()) ::
+          {status(), [UnifSolution.t()]}
+          | {{status(), [UnifSolution.t()]}, ShotUn.Trace.t()}
+  def unify_deepening(term_pairs, opts \\ [])
+
+  def unify_deepening({t1, t2} = pair, opts) when is_integer(t1) and is_integer(t2),
+    do: unify_deepening([pair], opts)
+
+  def unify_deepening(term_pairs, opts) when is_list(term_pairs) do
+    opts =
+      Keyword.validate!(opts,
+        first_depth: @first_depth,
+        max_depth: @max_depth,
+        limit: :infinity,
+        timeout: :infinity,
+        vis: false
+      )
+
+    max_depth = Keyword.fetch!(opts, :max_depth)
+
+    bounds = %{
+      max_depth: max_depth,
+      limit: Keyword.fetch!(opts, :limit),
+      deadline: deadline(Keyword.fetch!(opts, :timeout)),
+      vis?: Keyword.fetch!(opts, :vis)
+    }
+
+    deepen(term_pairs, min(Keyword.fetch!(opts, :first_depth), max_depth), nil, bounds)
   end
 
   @doc """
@@ -169,8 +245,7 @@ defmodule ShotUn do
 
     try do
       solutions = pre_unification(pairs, depth) |> Enum.to_list()
-      trace = :pre_unification |> Tracer.collect() |> ShotUn.Trace.prune_to_solutions()
-      {Stream.concat([solutions]), trace}
+      {Stream.concat([solutions]), collect_trace()}
     after
       Tracer.stop()
     end
@@ -184,55 +259,139 @@ defmodule ShotUn do
     Stream.resource(
       fn ->
         TF.start_scratchpad()
-
-        initial_scope =
-          for {l_id, r_id} <- term_pairs,
-              id <- [l_id, r_id],
-              fvar <- TF.get_term!(id).fvars,
-              into: MapSet.new(),
-              do: fvar
-
-        root_id =
-          Tracer.record(nil, fn ->
-            %{
-              kind: :start,
-              rule: :init,
-              pairs: Tracer.format_pairs(term_pairs),
-              substs: [],
-              flex: [],
-              depth: depth
-            }
-          end)
-
-        initial_state = %{
-          pairs: term_pairs,
-          substs: [],
-          flex: [],
-          depth: depth,
-          trace_id: root_id
-        }
-
-        {[initial_state], initial_scope}
+        initial_search(term_pairs, depth)
       end,
-      fn
-        {[], _scope} = acc ->
-          {:halt, acc}
+      fn {stack, scope} = acc ->
+        case explore_branch(stack, false, :infinity) do
+          {:solution, raw_solution, new_stack, _cut?} ->
+            {[finish_solution(raw_solution, scope)], {new_stack, scope}}
 
-        {[current | remaining], scope} = acc ->
-          case explore_branch([current | remaining]) do
-            nil ->
-              {:halt, acc}
-
-            {raw_solution, new_stack} ->
-              cleaned_solution = clean_solution(raw_solution, scope)
-              committed_solution = commit_solution(cleaned_solution)
-              {[committed_solution], {new_stack, scope}}
-          end
+          {:done, _cut?} ->
+            {:halt, acc}
+        end
       end,
       fn _acc ->
         TF.stop_scratchpad()
       end
     )
+  end
+
+  # The stack with the initial state, and the free variables of the problem:
+  # a solution is restricted to these.
+  defp initial_search(term_pairs, depth) do
+    initial_scope =
+      for {l_id, r_id} <- term_pairs,
+          id <- [l_id, r_id],
+          fvar <- TF.get_term!(id).fvars,
+          into: MapSet.new(),
+          do: fvar
+
+    root_id =
+      Tracer.record(nil, fn ->
+        %{
+          kind: :start,
+          rule: :init,
+          pairs: Tracer.format_pairs(term_pairs),
+          substs: [],
+          flex: [],
+          depth: depth
+        }
+      end)
+
+    initial_state = %{
+      pairs: term_pairs,
+      substs: [],
+      flex: [],
+      depth: depth,
+      trace_id: root_id
+    }
+
+    {[initial_state], initial_scope}
+  end
+
+  defp finish_solution(raw_solution, scope),
+    do: raw_solution |> clean_solution(scope) |> commit_solution()
+
+  ##############################################################################
+  # GROWING DEPTH BOUND
+  ##############################################################################
+
+  defp deadline(:infinity), do: :infinity
+  defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
+
+  defp expired?(:infinity), do: false
+  defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
+
+  # `before` is the round with the bound before `depth`, or `nil`.
+  defp deepen(term_pairs, depth, before, bounds) do
+    round = bounded_round(term_pairs, depth, bounds)
+
+    case round do
+      {{:depth_exceeded, _solutions}, _trace} when depth < bounds.max_depth ->
+        deepen(term_pairs, min(max(2 * depth, 1), bounds.max_depth), round, bounds)
+
+      {{:timed_out, solutions}, _trace} ->
+        with_trace(more_solutions(before, solutions) || round, bounds)
+
+      _ended ->
+        with_trace(round, bounds)
+    end
+  end
+
+  defp more_solutions({{_status, earlier}, trace}, solutions)
+       when length(earlier) > length(solutions),
+       do: {{:timed_out, earlier}, trace}
+
+  defp more_solutions(_before, _solutions), do: nil
+
+  defp with_trace({result, _trace}, %{vis?: false}), do: result
+  defp with_trace(round, %{vis?: true}), do: round
+
+  # One search with the bound `depth`: its status, its solutions and, under
+  # `vis: true`, its trace.
+  defp bounded_round(term_pairs, depth, %{vis?: vis?} = bounds) do
+    if vis?, do: Tracer.start()
+    TF.start_scratchpad()
+
+    try do
+      {stack, scope} = initial_search(term_pairs, depth)
+      result = collect_solutions(stack, scope, false, [], bounds)
+      {result, if(vis?, do: collect_trace())}
+    after
+      TF.stop_scratchpad()
+      if vis?, do: Tracer.stop()
+    end
+  end
+
+  defp collect_trace,
+    do: :pre_unification |> Tracer.collect() |> ShotUn.Trace.prune_to_solutions()
+
+  # `cut?` says whether a branch was given up at the depth bound, `found`
+  # holds the solutions so far, the latest first.
+  defp collect_solutions([], _scope, false, found, _bounds),
+    do: {:complete, Enum.reverse(found)}
+
+  # Enough solutions end the search, whatever the last branch did: the next
+  # round would only find them again.
+  defp collect_solutions(_stack, _scope, _cut?, found, %{limit: limit})
+       when length(found) >= limit,
+       do: {:limit_reached, Enum.reverse(found)}
+
+  defp collect_solutions([], _scope, true, found, _bounds),
+    do: {:depth_exceeded, Enum.reverse(found)}
+
+  defp collect_solutions(stack, scope, cut?, found, bounds) do
+    case explore_branch(stack, cut?, bounds.deadline) do
+      {:solution, raw_solution, new_stack, cut?} ->
+        found = [finish_solution(raw_solution, scope) | found]
+        collect_solutions(new_stack, scope, cut?, found, bounds)
+
+      {:done, cut?} ->
+        collect_solutions([], scope, cut?, found, bounds)
+
+      :timeout ->
+        {:timed_out, Enum.reverse(found)}
+    end
   end
 
   defp clean_solution(%{substitutions: substs, flex_pairs: flex}, initial_scope) do
@@ -267,29 +426,41 @@ defmodule ShotUn do
   # MAIN UNIFICATION LOGIC
   ##############################################################################
 
-  @spec explore_branch([search_state()]) :: {UnifSolution.t(), [search_state()]} | nil
-  defp explore_branch([]), do: nil
+  # `cut?` records whether a branch was given up at the depth bound; without
+  # that, the end of the search means that there are no further solutions.
+  @spec explore_branch([search_state()], boolean(), :infinity | integer()) ::
+          {:solution, UnifSolution.t(), [search_state()], boolean()}
+          | {:done, boolean()}
+          | :timeout
+  defp explore_branch([], cut?, _deadline), do: {:done, cut?}
 
-  defp explore_branch([current | remaining]) do
-    case step(current) do
-      :fail ->
-        explore_branch(remaining)
+  defp explore_branch([current | remaining], cut?, deadline) do
+    if expired?(deadline) do
+      :timeout
+    else
+      case step(current) do
+        :fail ->
+          explore_branch(remaining, cut?, deadline)
 
-      {:solution, solution} ->
-        {solution, remaining}
+        :cut ->
+          explore_branch(remaining, true, deadline)
 
-      {:branch, new_branches} ->
-        explore_branch(new_branches ++ remaining)
+        {:solution, solution} ->
+          {:solution, solution, remaining, cut?}
 
-      {:next, updated_state} ->
-        explore_branch([updated_state | remaining])
+        {:branch, new_branches} ->
+          explore_branch(new_branches ++ remaining, cut?, deadline)
+
+        {:next, updated_state} ->
+          explore_branch([updated_state | remaining], cut?, deadline)
+      end
     end
   end
 
   @spec step(search_state()) :: step_t()
   defp step(%{depth: 0, trace_id: parent}) do
     _ = Tracer.record_fail(parent, :depth_exhausted)
-    :fail
+    :cut
   end
 
   defp step(%{pairs: [], substs: substs, flex: flex, trace_id: parent}) do
