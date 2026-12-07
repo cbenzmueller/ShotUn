@@ -142,4 +142,62 @@ defmodule ShotUn.SimplificationTest do
       assert_unifiers([pair], solutions)
     end
   end
+
+  describe "bindings without search" do
+    test "a variable of function type is bound to a term it does not occur in" do
+      x = TF.make_free_var_term("F", type_ii())
+      deep = lambda(type_i(), fn y -> tower(f(), 14, y) end)
+
+      # Imitation step by step would need 15 bindings.
+      assert [%UnifSolution{substitutions: [%{term_id: ^deep}], flex_pairs: []}] =
+               Enum.to_list(ShotUn.unify({x, deep}))
+
+      assert [%UnifSolution{substitutions: [%{term_id: ^deep}], flex_pairs: []}] =
+               Enum.to_list(ShotUn.unify({deep, x}, 1))
+    end
+
+    test "λx. X = λx. t is X = t when t does not depend on x" do
+      x = TF.make_free_var_term("X", type_i())
+      deep = tower(f(), 14, a())
+      pair = {lambda(type_i(), fn _ -> x end), lambda(type_i(), fn _ -> deep end)}
+
+      assert [%UnifSolution{substitutions: [%{term_id: ^deep}], flex_pairs: []}] =
+               Enum.to_list(ShotUn.unify(pair, 1))
+    end
+
+    test "λx y. F y = λx y. t is F = λy. t when t does not depend on x" do
+      x = TF.make_free_var_term("F", type_ii())
+      body = fn y -> app(g(), [y, tower(f(), 12, y)]) end
+      left = lambda([type_i(), type_i()], fn _x, y -> app(x, y) end)
+      right = lambda([type_i(), type_i()], fn _x, y -> body.(y) end)
+      expected = lambda(type_i(), body)
+
+      assert [%UnifSolution{substitutions: [%{term_id: ^expected}], flex_pairs: []}] =
+               Enum.to_list(ShotUn.unify({left, right}, 1))
+    end
+
+    test "λx. X = λx. t fails when t keeps x" do
+      x = TF.make_free_var_term("X", type_i())
+      pair = {lambda(type_i(), fn _ -> x end), lambda(type_i(), fn y -> app(f(), y) end)}
+
+      assert {:complete, []} == ShotUn.unify_deepening(pair, first_depth: 1, max_depth: 1)
+    end
+
+    test "λx. X = λx. f (F x) is left to the general rules" do
+      x = TF.make_free_var_term("X", type_i())
+      z = TF.make_free_var_term("F", type_ii())
+      pair = {lambda(type_i(), fn _ -> x end), lambda(type_i(), fn y -> app(f(), app(z, y)) end)}
+
+      # F may discard x: a pre-unifier binds X to f H and leaves λx. H = λx. F x.
+      assert {:complete, [%UnifSolution{flex_pairs: [_]}]} = decide(pair)
+    end
+
+    test "flex-flex pairs are still deferred, not bound" do
+      x = TF.make_free_var_term("X", type_i())
+      y = TF.make_free_var_term("Y", type_i())
+
+      assert [%UnifSolution{substitutions: [], flex_pairs: [{^x, ^y}]}] =
+               Enum.to_list(ShotUn.unify({x, y}))
+    end
+  end
 end

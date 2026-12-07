@@ -667,19 +667,44 @@ defmodule ShotUn do
   @spec simplify_flex_rigid(Term.t(), Term.t(), search_state(), [term_pair()]) ::
           step_t() | :stuck
   defp simplify_flex_rigid(%Term{head: var} = flex, rigid, state, rest) do
-    cond do
-      eta_variable(flex) == :error ->
+    case eta_variable(flex) do
+      :error ->
         :stuck
 
-      var not in rigid.fvars ->
-        if flex.args == [] and flex.bvars == [], do: bind(var, rigid, state, rest), else: :stuck
+      {:ok, unused} ->
+        cond do
+          var not in rigid.fvars ->
+            eliminate(var, unused, flex, rigid, state, rest)
 
-      rigid_occurrence?(var, rigid) ->
-        fail(state, :occurs, "#{Formatter.format!(var)} occurs in target")
+          rigid_occurrence?(var, rigid) ->
+            fail(state, :occurs, "#{Formatter.format!(var)} occurs in target")
 
-      # The occurrence may be in an argument that a binding discards.
-      true ->
-        :stuck
+          # The occurrence may be in an argument that a binding discards.
+          true ->
+            :stuck
+        end
+    end
+  end
+
+  # The flex side is the variable itself (in η-long form), and it does not
+  # occur in the rigid side: X = t is solved by binding X to t.
+  defp eliminate(var, 0, _flex, rigid, state, rest), do: bind(var, rigid.id, state, rest)
+
+  # λx̄ ȳ. X ȳ = λx̄ ȳ. t, where X does not use the binders x̄: if t does not
+  # depend on x̄ either, this is X = λȳ. t. Dependence is read off the
+  # syntax by opening both abstractions with fresh variables; if t depends
+  # on x̄, the pair is left to the general rules.
+  defp eliminate(var, unused, flex, rigid, state, rest) do
+    opened = Enum.map(flex.bvars, &Declaration.fresh_var(&1.type))
+    body_id = TF.fold_apply!(rigid.id, Enum.map(opened, &TF.make_term/1))
+    {dropped, kept} = Enum.split(opened, unused)
+    body_fvars = TF.get_term!(body_id).fvars
+
+    if Enum.any?(dropped, &(&1 in body_fvars)) do
+      :stuck
+    else
+      binding_id = List.foldr(kept, body_id, &TF.make_abstr_term!(&2, &1))
+      bind(var, binding_id, state, rest)
     end
   end
 
@@ -731,8 +756,8 @@ defmodule ShotUn do
     end)
   end
 
-  defp bind(var, right_term, state, rest_pairs) do
-    new_subst = Substitution.new(var, right_term.id)
+  defp bind(var, term_id, state, rest_pairs) do
+    new_subst = Substitution.new(var, term_id)
     new_state = apply_substitution(new_subst, state, rest_pairs)
     {:next, record_step(:bind, new_state, fn -> Tracer.format_subst(new_subst) end)}
   end
